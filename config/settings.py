@@ -126,3 +126,7 @@ LOGIN_URL = 'login'
 
 # Ép Django sau khi xử lý đăng nhập xong (ở một số luồng hệ thống) tự động điều hướng thẳng về trang chủ
 LOGIN_REDIRECT_URL = 'home'
+
+# API Keys
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
+GROQ_API_KEY = os.getenv('GROQ_API_KEY')

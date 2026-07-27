@@ -1,15 +1,23 @@
+import sys
+import io
+if sys.version_info >= (3, 7):
+    sys.stdout.reconfigure(encoding='utf-8')
+else:
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib.auth.models import User
 from django.contrib.auth.decorators import login_required 
 from django.contrib.auth import authenticate, login
 from .models import Property
+from .forms import PropertyForm
 import pandas as pd
 import joblib
 import os
-import requests
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.conf import settings
+from groq import Groq
 
 # 1. Hàm xem trang chủ (Bắt buộc đăng nhập)
 @login_required
@@ -59,98 +67,74 @@ def custom_login(request):
             
     return render(request, 'properties/login.html')
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or getattr(settings, "GEMINI_API_KEY", None)
-
-GEMINI_MODEL_NAMES = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-001",
-]
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY") or getattr(settings, "GROQ_API_KEY", None)
+GROQ_CLIENT = None
+if GROQ_API_KEY:
+    GROQ_CLIENT = Groq(api_key=GROQ_API_KEY)
 
 MODEL_PATH = 'bot_du_doan_nang_cap.pkl'
 DATASET_MODEL = None
-if os.path.exists(MODEL_PATH):
-    try:
-        DATASET_MODEL = joblib.load(MODEL_PATH)
-    except Exception as exc:
-        print(f"Không tải được model dataset: {exc}")
 
-
-def get_gemini_reply(prompt):
-    if not GEMINI_API_KEY:
-        raise RuntimeError("Chưa cấu hình API key Gemini")
-
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": prompt}],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.7,
-            "topP": 0.95,
-            "maxOutputTokens": 300,
-        },
-    }
-
-    last_error = None
-    for model_name in GEMINI_MODEL_NAMES:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+def load_dataset_model():
+    global DATASET_MODEL
+    if DATASET_MODEL is None and os.path.exists(MODEL_PATH):
         try:
-            response = requests.post(url, json=payload, timeout=60)
-        except requests.exceptions.RequestException as exc:
-            last_error = RuntimeError(f"Lỗi kết nối Gemini với {model_name}: {exc}")
-            continue
+            DATASET_MODEL = joblib.load(MODEL_PATH)
+        except Exception as exc:
+            print(f"Không tải được model dataset: {exc}")
+    return DATASET_MODEL
 
-        if response.status_code == 200:
-            data = response.json()
-            candidates = data.get("candidates", [])
-            if not candidates:
-                last_error = RuntimeError(f"Gemini {model_name} không trả về câu trả lời")
-                continue
 
-            parts = candidates[0].get("content", {}).get("parts", [])
-            reply = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
-            return reply.strip() or ""
-
-        if response.status_code == 403:
-            last_error = RuntimeError(
-                "Gemini chưa được cấp quyền truy cập. Vui lòng kiểm tra billing hoặc quyền API trên Google Cloud."
-            )
-            continue
-
-        if response.status_code == 429:
-            raise RuntimeError(
-                "Gemini bị giới hạn quota. Vui lòng kiểm tra billing hoặc chờ một lúc rồi thử lại."
-            )
-
-        last_error = RuntimeError(
-            f"Gemini {model_name} trả về lỗi {response.status_code}: {response.text[:300]}"
+def get_groq_reply(prompt):
+    if not GROQ_CLIENT:
+        raise RuntimeError("Chưa cấu hình API key Groq")
+    
+    try:
+        completion = GROQ_CLIENT.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Bạn là một chuyên gia tư vấn bất động sản tại Việt Nam, nói chuyện một cách tự nhiên, thân thiện như người thật. Trả lời ngắn gọn, dễ hiểu, tập trung vào các vấn đề mua/bán/thuê nhà, phong thủy, luật đất đai."
+                },
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            temperature=0.7,
+            max_tokens=300,
         )
-
-    if last_error:
-        raise last_error
-    raise RuntimeError("Gemini API không trả về kết quả")
+        return completion.choices[0].message.content.strip()
+    except Exception as exc:
+        raise RuntimeError(f"Lỗi kết nối Groq: {exc}")
 
 
 def get_dataset_reply(user_message):
-    if DATASET_MODEL is None:
+    model = load_dataset_model()
+    if model is None:
         return None
 
     text = user_message.lower()
-    dien_tich = None
+    import re
+    # Trigger if message has price keywords OR (area units + number, for one-shot)
+    price_keywords = ['giá', 'giá nhà', 'định giá', 'dự đoán giá', 'giá bao nhiêu', 'giá thế nào']
+    has_price_keyword = any(keyword in text for keyword in price_keywords)
+    has_area = bool(re.search(r'(\d+[\.,]?\d*)\s*(m2|m²|mét vuông|m)', text))
+    if not (has_price_keyword or has_area):
+        return None
+
+    dien_tich = 60  # Mặc định 60m² nếu không có
     so_phong_ngu = 2
     so_phong_tam = 1
-    khu_vuc = 'Hà Nội'
+    khu_vực = 'Hà Nội'  # Fixed: added tone mark
     loai_nha = 'Nhà phố'
     vi_tri = 'Mặt tiền'
     nam_xay_dung = 2024
 
     # Giải thích: cố gắng trích xuất vài thông số từ câu hỏi
     import re
-    dt_match = re.search(r'(\d+[\.,]?\d*)\s*(m2|m²|mét vuông)', text)
+    dt_match = re.search(r'(\d+[\.,]?\d*)\s*(m2|m²|mét vuông|m)', text)
     if dt_match:
         dien_tich = float(dt_match.group(1).replace(',', '.'))
 
@@ -163,11 +147,11 @@ def get_dataset_reply(user_message):
         so_phong_tam = min(int(pt_match.group(1)), 6)
 
     if 'hcm' in text or 'hồ chí minh' in text or 'sài gòn' in text:
-        khu_vuc = 'Hồ Chí Minh'
+        khu_vực = 'Hồ Chí Minh'  # Fixed: added tone mark
     elif 'hà nội' in text or 'hn' in text:
-        khu_vuc = 'Hà Nội'
-    elif 'đà nẵng' in text:
-        khu_vuc = 'Đà Nẵng'
+        khu_vực = 'Hà Nội'  # Fixed: added tone mark
+    elif 'đà nẵng' in text or 'dn' in text:
+        khu_vực = 'Đà Nẵng'  # Fixed: added tone mark
 
     # Chuẩn hóa loai_nha giống như train_bot.py
     if any(keyword in text for keyword in ['chung cư', 'căn hộ', 'phòng trọ']):
@@ -194,23 +178,38 @@ def get_dataset_reply(user_message):
         if year_match2:
             nam_xay_dung = int(year_match2.group(1))
 
-    if dien_tich is None:
-        return None
+    # Không cần bắt buộc dien_tich nữa, dùng mặc định nếu không có
+    # Nhưng vẫn thử tìm nếu có số đơn lẻ (không có m²)
+    if dt_match is None:
+        num_match = re.search(r'(\d+[\.,]?\d*)', text)
+        if num_match:
+            dien_tich = float(num_match.group(1).replace(',', '.'))
 
     df = pd.DataFrame([{
         'dien_tich': dien_tich,
         'so_phong_ngu': so_phong_ngu,
         'so_phong_tam': so_phong_tam,
-        'khu_vực': khu_vuc,
+        'khu_vực': khu_vực,
         'loai_nha': loai_nha,
         'vi_tri': vi_tri,
         'nam_xay_dung': nam_xay_dung,
     }])
 
     try:
-        predicted_price = DATASET_MODEL.predict(df)[0]
-        return f"Dựa trên dữ liệu thị trường hiện có, giá ước tính khoảng {round(predicted_price,1):,} triệu VND."
-    except Exception:
+        predicted_price = model.predict(df)[0]
+        return (
+            f"📊 Dự đoán giá nhà:\n"
+            f"- Diện tích: {dien_tich}m²\n"
+            f"- Phòng ngủ: {so_phong_ngu}\n"
+            f"- Phòng tắm: {so_phong_tam}\n"
+            f"- Khu vực: {khu_vực}\n"
+            f"- Loại nhà: {loai_nha}\n"
+            f"- Vị trí: {vi_tri}\n"
+            f"- Năm xây dựng: {nam_xay_dung}\n"
+            f"💰 Giá ước tính: {round(predicted_price,1):,} triệu VND"
+        )
+    except Exception as e:
+        print(f"Lỗi dự đoán: {e}")
         return None
 
 
@@ -221,15 +220,152 @@ def build_fallback_reply(user_message):
 
     text = user_message.lower()
 
+    # Chào hỏi
+    if any(keyword in text for keyword in ["chào", "hi", "hello", "xin chào"]):
+        return "👋 Chào bạn! Mình là trợ lý AI bất động sản, sẵn sàng giúp bạn về giá nhà, phong thủy hay lời khuyên mua/bán/thuê!"
+    # Hỏi về năng lực
+    if any(keyword in text for keyword in ["bạn làm được gì", "giúp được gì", "có thể làm gì"]):
+        return "🤖 Mình có thể giúp bạn:\n- Dự đoán giá nhà dựa trên diện tích, khu vực\n- Tư vấn về phong thủy nhà ở\n- Lời khuyên về mua/bán/thuê bất động sản!"
+    # Hỏi về giá/mua/bán/thuê/đầu tư
     if any(keyword in text for keyword in ["giá", "mua", "bán", "thuê", "đầu tư"]):
         return (
-            "Mình đang dùng chế độ phản hồi dự phòng. "
-            "Để đánh giá giá nhà, bạn nên cung cấp diện tích, vị trí, số phòng ngủ, số phòng tắm và tình trạng nhà."
+            "💡 Để dự đoán giá chính xác hơn, bạn cung cấp thêm thông tin như:\n"
+            "- Diện tích (vd: 80m²)\n"
+            "- Số phòng ngủ (vd: 3)\n"
+            "- Khu vực (vd: Quận 7, Hồ Chí Minh)\n"
+            "Ví dụ: 'Giá nhà 80m2 quận 7'"
         )
+    # Phong thủy
     if any(keyword in text for keyword in ["phong thủy", "hướng", "mùi", "vượng"]):
-        return "Với phong thủy, nên ưu tiên ánh sáng, thông thoáng, thoát khí và bố trí phòng ngủ hợp lý."
-    return "Mình có thể hỗ trợ về giá nhà, thuê/mua, vị trí, phong thủy và các yếu tố ảnh hưởng đến giá bất động sản."
+        return "Với phong thủy, nên ưu tiên ánh sáng, thông thoáng, thoát khí và bố trí phòng ngủ hợp lý!"
+    # Cảm ơn
+    if any(keyword in text for keyword in ["cảm ơn", "thank you", "thanks"]):
+        return "😊 Không có gì! Nếu cần giúp đỡ thêm, cứ hỏi mình nhé!"
+    # Default
+    return (
+        "👋 Chào bạn! Mình là trợ lý AI bất động sản.\n"
+        "Bạn có thể hỏi về:\n"
+        "- Giá nhà (vd: 'giá nhà 80m2 quận 7')\n"
+        "- Phong thủy nhà ở\n"
+        "- Lời khuyên mua/bán/thuê"
+    )
 
+
+def extract_property_info(message, current_info=None):
+    """Trích xuất thông tin bất động sản từ tin nhắn, cập nhật vào current_info"""
+    if not current_info:
+        current_info = {
+            'dien_tich': None,
+            'so_phong_ngu': None,
+            'so_phong_tam': None,
+            'khu_vực': None,  # Fixed: added tone mark
+            'loai_nha': None,
+            'vi_tri': None,
+            'nam_xay_dung': None,
+        }
+    text = message.lower()
+    import re
+    
+    # Trích xuất diện tích
+    dt_match = re.search(r'(\d+[\.,]?\d*)\s*(m2|m²|mét vuông|m)', text)
+    if dt_match:
+        current_info['dien_tich'] = float(dt_match.group(1).replace(',', '.'))
+    else:
+        num_match = re.search(r'(\d+[\.,]?\d*)', text)
+        if num_match:
+            current_info['dien_tich'] = float(num_match.group(1).replace(',', '.'))
+    
+    # Số phòng ngủ
+    pn_match = re.search(r'(\d+)\s*(phòng ngủ|pn|phòng)', text)
+    if pn_match:
+        current_info['so_phong_ngu'] = min(int(pn_match.group(1)), 8)
+    # Số phòng tắm
+    pt_match = re.search(r'(\d+)\s*(phòng tắm|pt|toilet|wc)', text)
+    if pt_match:
+        current_info['so_phong_tam'] = min(int(pt_match.group(1)), 6)
+    
+    # Khu vực (more keywords)
+    if any(keyword in text for keyword in ['hcm', 'hồ chí minh', 'sài gòn', 'sg', 'tp hcm']):
+        current_info['khu_vực'] = 'Hồ Chí Minh'  # Fixed: added tone mark
+    elif any(keyword in text for keyword in ['hà nội', 'hn', 'thủ đô']):
+        current_info['khu_vực'] = 'Hà Nội'  # Fixed: added tone mark
+    elif any(keyword in text for keyword in ['đà nẵng', 'dn']):
+        current_info['khu_vực'] = 'Đà Nẵng'  # Fixed: added tone mark
+    
+    # Loại nhà
+    if any(keyword in text for keyword in ['chung cư', 'căn hộ', 'phòng trọ', 'ct']):
+        current_info['loai_nha'] = 'Chung cư'
+    elif any(keyword in text for keyword in ['biệt thự', 'nhà liền kề', 'bt']):
+        current_info['loai_nha'] = 'Biệt thự'
+    elif any(keyword in text for keyword in ['đất', 'đất nền']):
+        current_info['loai_nha'] = 'Đất nền'
+    elif any(keyword in text for keyword in ['nhà phố', 'nhà', 'np']):
+        current_info['loai_nha'] = 'Nhà phố'
+    
+    # Vị trí
+    if 'mặt tiền' in text or 'mt' in text:
+        current_info['vi_tri'] = 'Mặt tiền'
+    elif any(keyword in text for keyword in ['ngõ', 'hẻm', 'trong ngõ']):
+        current_info['vi_tri'] = 'Trong ngõ'
+    
+    # Năm xây dựng
+    year_match = re.search(r'(năm\s*xây\s*dựng|xây\s*dựng|năm)\s*(\d{4})', text)
+    if year_match:
+        current_info['nam_xay_dung'] = int(year_match.group(2))
+    else:
+        year_match2 = re.search(r'(\b(199\d|20[012]\d)\b)', text)
+        if year_match2:
+            current_info['nam_xay_dung'] = int(year_match2.group(1))
+    
+    return current_info
+
+def get_missing_info(info):
+    """Trả về trường thông tin còn thiếu (danh sách)"""
+    required = ['dien_tich']
+    missing = []
+    if not info.get('dien_tich'):
+        missing.append('dien_tich')
+    return missing
+
+def generate_conversational_prediction(info):
+    """Tạo câu trả lời dự đoán giá theo kiểu trò chuyện"""
+    # Điền mặc định cho các trường còn thiếu
+    final_info = {
+        'dien_tich': 60,
+        'so_phong_ngu': 2,
+        'so_phong_tam': 1,
+        'khu_vực': 'Hà Nội',  # Fixed: added tone mark
+        'loai_nha': 'Nhà phố',
+        'vi_tri': 'Mặt tiền',
+        'nam_xay_dung': 2024,
+    }
+    for key, value in info.items():
+        if value:
+            final_info[key] = value
+    
+    # Dự đoán giá
+    model = load_dataset_model()
+    if model is None:
+        return "Xin lỗi, hiện tại hệ thống không thể dự đoán giá được. Vui lòng thử lại sau!"
+    
+    df = pd.DataFrame([final_info])
+    try:
+        predicted_price = model.predict(df)[0]
+        return (
+            f"Okay, dựa trên thông tin bạn cung cấp:\n"
+            f"- Diện tích: {final_info['dien_tich']}m²\n"
+            f"- Phòng ngủ: {final_info['so_phong_ngu']}\n"
+            f"- Phòng tắm: {final_info['so_phong_tam']}\n"
+            f"- Khu vực: {final_info['khu_vực']}\n"
+            f"- Loại nhà: {final_info['loai_nha']}\n"
+            f"- Vị trí: {final_info['vi_tri']}\n"
+            f"- Năm xây dựng: {final_info['nam_xay_dung']}\n"
+            f"\n"
+            f"💰 Mình dự đoán giá khoảng {round(predicted_price,1):,} triệu VND nhé!"
+        )
+    except Exception as e:
+        print(f"Lỗi dự đoán: {e}")
+        return "Xin lỗi, mình không thể dự đoán giá được lúc này. Vui lòng thử lại sau!"
 
 @csrf_exempt
 def chat_tu_van(request):
@@ -240,55 +376,141 @@ def chat_tu_van(request):
             return JsonResponse({'reply': 'Vui lòng nhập câu hỏi.'})
 
         try:
-            # 🧠 1. KHỞI TẠO HOẶC LẤY LẠI LỊCH SỬ CHAT TỪ SESSION CỦA NGƯỜI DÙNG
-            # Nếu người dùng mới chat câu đầu tiên, tạo một mảng trống []
             if 'chat_history' not in request.session:
                 request.session['chat_history'] = []
+            if 'chat_state' not in request.session:
+                request.session['chat_state'] = {
+                    'mode': 'normal',  # 'normal' hoặc 'collecting_info'
+                    'property_info': {},
+                }
             
-            # Lấy lịch sử cũ ra
             history = request.session['chat_history']
-
-            # 🎭 2. ĐỊNH HÌNH TÍNH CÁCH (SYSTEM PROMPT) CHO GEMINI
-            system_instruction = (
-                "Bạn là một chuyên gia tư vấn bất động sản tại Việt Nam. "
-                "Hãy trả lời khách hàng một cách lịch sự, ngắn gọn, chuyên nghiệp. "
-                "Chỉ trả lời các vấn đề liên quan đến mua bán, thuê nhà, luật đất đai, phong thủy nhà ở. "
-                "Dưới đây là lịch sử cuộc trò chuyện và câu hỏi mới của khách hàng, hãy dựa vào đó để trả lời tiếp nối một cách logic.\n\n"
-            )
-
-            # 🔄 3. GỘP LỊCH SỬ CHAT CŨ VÀO NỘI DUNG GỬI LÊN GOOGLE
-            full_context = system_instruction
-            for chat in history:
-                full_context += f"Khách hàng: {chat['user']}\n"
-                full_context += f"AI Chuyên gia: {chat['bot']}\n"
+            state = request.session['chat_state']
             
-            # Thêm câu hỏi mới nhất hiện tại của người dùng vào cuối cùng
-            full_context += f"Khách hàng: {user_message}\nAI Chuyên gia:"
-
-            # Gọi Gemini tạo câu trả lời dựa trên toàn bộ ngữ cảnh từ trước đến nay
-            bot_reply = get_gemini_reply(full_context)
-            if not bot_reply.strip():
-                bot_reply = build_fallback_reply(user_message)
-
-            # 💾 4. LƯU CÂU CHAT MỚI NÀY VÀO LỊCH SỬ SESSION ĐỂ LẦN SAU DÙNG TIẾP
-            history.append({
-                'user': user_message,
-                'bot': bot_reply
-            })
+            # Kiểm tra xem người dùng có muốn hỏi về giá không
+            price_keywords = ['giá', 'giá nhà', 'định giá', 'dự đoán giá', 'giá bao nhiêu', 'giá thế nào']
+            is_price_question = any(keyword in user_message.lower() for keyword in price_keywords)
+            # Also treat messages with area (number + unit) as price-related
+            import re
+            has_area = bool(re.search(r'(\d+[\.,]?\d*)\s*(m2|m²|mét vuông|m)', user_message.lower()))
+            if has_area:
+                is_price_question = True
             
-            # Giới hạn chỉ nhớ 10 câu gần nhất để tránh đầy bộ nhớ và chậm AI
+            if state['mode'] == 'collecting_info':
+                # Kiểm tra xem tin nhắn có phải là trả lời thông tin hay không
+                import re
+                has_number = bool(re.search(r'\d+', user_message))
+                if not has_number and not is_price_question:
+                    # Không phải trả lời thông tin, reset về chế độ bình thường
+                    state['mode'] = 'normal'
+                    state['property_info'] = {}
+                    # Xử lý như tin nhắn bình thường
+                    if GROQ_CLIENT is None:
+                        bot_reply = build_fallback_reply(user_message)
+                    else:
+                        try:
+                            # Build full context with chat history
+                            messages = [
+                                {
+                                    "role": "system",
+                                    "content": "Bạn là một chuyên gia tư vấn bất động sản tại Việt Nam, nói chuyện một cách tự nhiên, thân thiện như người thật. Trả lời ngắn gọn, dễ hiểu, tập trung vào các vấn đề mua/bán/thuê nhà, luật đất đai, phong thủy. Nếu khách hàng hỏi về giá nhà, hãy khuyến khích họ cung cấp thông tin chi tiết như diện tích, vị trí để mình có thể giúp dự đoán."
+                                }
+                            ]
+                            for chat in history:
+                                messages.append({"role": "user", "content": chat['user']})
+                                messages.append({"role": "assistant", "content": chat['bot']})
+                            messages.append({"role": "user", "content": user_message})
+                            
+                            completion = GROQ_CLIENT.chat.completions.create(
+                                model="llama-3.1-8b-instant",
+                                messages=messages,
+                                temperature=0.7,
+                                max_tokens=300,
+                            )
+                            bot_reply = completion.choices[0].message.content.strip()
+                            if not bot_reply:
+                                bot_reply = build_fallback_reply(user_message)
+                        except Exception as e:
+                            print(f"Lỗi Groq: {e}")
+                            bot_reply = build_fallback_reply(user_message)
+                else:
+                    # Đang thu thập thông tin, trích xuất thông tin mới
+                    state['property_info'] = extract_property_info(user_message, state['property_info'])
+                    missing = get_missing_info(state['property_info'])
+                    
+                    if not missing:
+                        # Đủ thông tin, dự đoán và quay về chế độ bình thường
+                        bot_reply = generate_conversational_prediction(state['property_info'])
+                        state['mode'] = 'normal'
+                        state['property_info'] = {}
+                    else:
+                        # Hỏi tiếp thông tin còn thiếu
+                        if 'dien_tich' in missing:
+                            bot_reply = "Bạn có thể cho mình biết diện tích của ngôi nhà bao nhiêu m² không?"
+            elif is_price_question:
+                # Người dùng hỏi về giá, bắt đầu thu thập thông tin
+                state['property_info'] = extract_property_info(user_message)
+                missing = get_missing_info(state['property_info'])
+                
+                if not missing:
+                    bot_reply = generate_conversational_prediction(state['property_info'])
+                    state['mode'] = 'normal'
+                    state['property_info'] = {}
+                else:
+                    state['mode'] = 'collecting_info'
+                    if 'dien_tich' in missing:
+                        bot_reply = "Để dự đoán giá chính xác, bạn có thể cho mình biết diện tích của ngôi nhà bao nhiêu m² không?"
+            else:
+                # Chế độ bình thường: dùng Groq if available, else fallback
+                if GROQ_CLIENT is None:
+                    bot_reply = build_fallback_reply(user_message)
+                else:
+                    try:
+                        messages = [
+                            {
+                                "role": "system",
+                                "content": "Bạn là một chuyên gia tư vấn bất động sản tại Việt Nam, nói chuyện một cách tự nhiên, thân thiện như người thật. Trả lời ngắn gọn, dễ hiểu, tập trung vào các vấn đề mua/bán/thuê nhà, luật đất đai, phong thủy."
+                            }
+                        ]
+                        for chat in history:
+                            messages.append({"role": "user", "content": chat['user']})
+                            messages.append({"role": "assistant", "content": chat['bot']})
+                        messages.append({"role": "user", "content": user_message})
+                        
+                        completion = GROQ_CLIENT.chat.completions.create(
+                            model="llama-3.1-8b-instant",
+                            messages=messages,
+                            temperature=0.7,
+                            max_tokens=300,
+                        )
+                        bot_reply = completion.choices[0].message.content.strip()
+                        if not bot_reply:
+                            bot_reply = build_fallback_reply(user_message)
+                    except Exception as e:
+                        print(f"Lỗi Groq: {e}")
+                        bot_reply = build_fallback_reply(user_message)
+            
+            # Lưu lịch sử chat
+            history.append({'user': user_message, 'bot': bot_reply})
             if len(history) > 10:
                 history.pop(0)
-
-            # Cập nhật lại session và đánh dấu đã thay đổi để Django lưu vào Database
+            
+            # Cập nhật session
             request.session['chat_history'] = history
+            request.session['chat_state'] = state
             request.session.modified = True
             
-            # Trả kết quả về cho giao diện web hiển thị
             return JsonResponse({'reply': bot_reply})
             
         except Exception as e:
             print(f"Lỗi AI: {str(e)}")
+            # Reset state nếu lỗi
+            if 'chat_state' in request.session:
+                request.session['chat_state'] = {
+                    'mode': 'normal',
+                    'property_info': {},
+                }
+                request.session.modified = True
             fallback_reply = build_fallback_reply(user_message)
             return JsonResponse({'reply': fallback_reply})
             
@@ -316,12 +538,10 @@ def predict_price(request):
             'nam_xay_dung': nam_xay_dung
         }])
 
-        # 3. Đường dẫn nạp file bộ não AI thành phẩm
-        model_path = 'bot_du_doan_nang_cap.pkl'
+        # 3. Nạp model
+        bot_brain = load_dataset_model()
         
-        if os.path.exists(model_path):
-            bot_brain = joblib.load(model_path)
-            
+        if bot_brain:
             # AI thực hiện tính toán giá (Kết quả trả về đơn vị Triệu VND)
             predicted_price_raw = bot_brain.predict(input_data)[0]
             
@@ -361,3 +581,43 @@ def predict_price(request):
             return render(request, 'properties/predict_result.html', {'error': 'Hệ thống chưa nạp được file bot_du_doan_nang_cap.pkl!'})
 
     return render(request, 'properties/predict.html')
+
+# 5. Hàm tạo nhà mới
+@login_required
+def property_create(request):
+    if request.method == 'POST':
+        form = PropertyForm(request.POST, request.FILES)
+        if form.is_valid():
+            property = form.save(commit=False)
+            property.nguoi_dang = request.user
+            property.save()
+            return redirect('property_detail', pk=property.pk)
+    else:
+        form = PropertyForm()
+    return render(request, 'properties/property_form.html', {'form': form})
+
+# 6. Hàm sửa nhà
+@login_required
+def property_edit(request, pk):
+    property = get_object_or_404(Property, pk=pk)
+    if request.user != property.nguoi_dang and not request.user.is_staff:
+        return redirect('home')  # Không cho phép sửa nếu không phải người đăng hoặc admin
+    if request.method == 'POST':
+        form = PropertyForm(request.POST, request.FILES, instance=property)
+        if form.is_valid():
+            form.save()
+            return redirect('property_detail', pk=property.pk)
+    else:
+        form = PropertyForm(instance=property)
+    return render(request, 'properties/property_form.html', {'form': form})
+
+# 7. Hàm xóa nhà
+@login_required
+def property_delete(request, pk):
+    property = get_object_or_404(Property, pk=pk)
+    if request.user != property.nguoi_dang and not request.user.is_staff:
+        return redirect('home')
+    if request.method == 'POST':
+        property.delete()
+        return redirect('home')
+    return render(request, 'properties/property_confirm_delete.html', {'property': property})
