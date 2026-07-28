@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.metrics import accuracy_score
 from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
@@ -229,6 +231,24 @@ def build_training_frame(files=None):
     return combined_df.sample(n=sample_size, random_state=42)
 
 
+def create_price_segment_labels(y):
+    """Tạo nhãn phân khúc giá cho Logistic Regression."""
+    labels = ["Thấp", "Trung bình", "Cao"]
+    try:
+        segments = pd.qcut(y, q=3, labels=labels, duplicates="drop")
+        if getattr(segments, "nunique", lambda: 0)() >= 2:
+            return segments.astype(str)
+    except Exception:
+        pass
+
+    median_price = y.median()
+    return pd.Series(
+        np.where(y <= median_price, "Thấp", "Cao"),
+        index=y.index,
+        dtype="object",
+    )
+
+
 def train_model(files=None, output_path="bot_du_doan_nang_cap.pkl"):
     df_final = build_training_frame(files=files)
 
@@ -246,25 +266,72 @@ def train_model(files=None, output_path="bot_du_doan_nang_cap.pkl"):
         ]
     )
 
-    bot_model = Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("regressor", RandomForestRegressor(n_estimators=250, max_depth=18, random_state=42, n_jobs=-1)),
-        ]
+    regression_models = {
+        "Random Forest": Pipeline(
+            steps=[
+                ("preprocessor", preprocessor),
+                ("regressor", RandomForestRegressor(n_estimators=250, max_depth=18, random_state=42, n_jobs=-1)),
+            ]
+        ),
+        "Linear Regression": Pipeline(
+            steps=[
+                ("preprocessor", preprocessor),
+                ("regressor", LinearRegression()),
+            ]
+        ),
+    }
+
+    print('[3] Bot AI đang thực hiện học tập quy luật thị trường gộp (Bán & Thuê) với nhiều thuật toán...')
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    regression_results = {}
+    best_model_name = None
+    best_model = None
+    best_mae = None
+
+    for model_name, model in regression_models.items():
+        print(f'Đang huấn luyện {model_name}...')
+        model.fit(X_train, y_train)
+        pred_test = model.predict(X_test)
+        mae = mean_absolute_error(y_test, pred_test)
+        regression_results[model_name] = mae
+        print(f'- {model_name} MAE: {mae:.2f} triệu VND')
+
+        if best_mae is None or mae < best_mae:
+            best_mae = mae
+            best_model_name = model_name
+            best_model = model
+
+    print(f'[4] Model hồi quy tốt nhất: {best_model_name} (MAE: {best_mae:.2f} triệu VND)')
+
+    y_segment = create_price_segment_labels(y)
+    segment_counts = y_segment.value_counts()
+    can_stratify = len(segment_counts) >= 2 and segment_counts.min() >= 2
+    X_train_cls, X_test_cls, y_train_cls, y_test_cls = train_test_split(
+        X,
+        y_segment,
+        test_size=0.2,
+        random_state=42,
+        stratify=y_segment if can_stratify else None,
     )
 
-    print('[3] Bot AI đang thực hiện học tập quy luật thị trường gộp (Bán & Thuê) với cấu hình mạnh hơn...')
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-    bot_model.fit(X_train, y_train)
-    pred_test = bot_model.predict(X_test)
-    mae = mean_absolute_error(y_test, pred_test)
-    print(f'[4] MAE trên tập test: {mae:.2f} triệu VND')
+    logistic_model = Pipeline(
+        steps=[
+            ("preprocessor", preprocessor),
+            ("classifier", LogisticRegression(max_iter=3000)),
+        ]
+    )
+    logistic_model.fit(X_train_cls, y_train_cls)
+    pred_cls = logistic_model.predict(X_test_cls)
+    logistic_accuracy = accuracy_score(y_test_cls, pred_cls)
+    print(f'[5] Logistic Regression accuracy (phân khúc giá): {logistic_accuracy:.4f}')
 
-    joblib.dump(bot_model, output_path)
-    print(f'\nTHÀNH CÔNG: Bộ não AI đã được nâng cấp và lưu lại tại {output_path}!')
-    return bot_model
+    joblib.dump(best_model, output_path)
+    logistic_output_path = "bot_phan_khuc_logistic.pkl"
+    joblib.dump(logistic_model, logistic_output_path)
 
-
-
+    print(f'\nTHÀNH CÔNG: Đã lưu model hồi quy tốt nhất tại {output_path}!')
+    print(f'THÀNH CÔNG: Đã lưu model Logistic Regression tại {logistic_output_path}!')
+    return best_model
 if __name__ == "__main__":
     train_model()
